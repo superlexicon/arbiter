@@ -973,9 +973,11 @@ pub struct ExecutionCoordinator {
 impl ExecutionCoordinator {
     pub fn new(mode: ExecutionMode, contracts: Vec<ContractSpec>, audit_log_path: Option<&Path>) -> Result<Self> {
         let cmap = contracts.into_iter().map(|c| (c.contract_id, c)).collect();
-        let audit_file = if let Some(p) = audit_log_path {
+        let audit_file = if let Some(p) = audit_log_path.filter(|p| !p.as_os_str().is_empty()) {
             if let Some(parent) = p.parent() {
-                std::fs::create_dir_all(parent)?;
+                if !parent.as_os_str().is_empty() {
+                    std::fs::create_dir_all(parent)?;
+                }
             }
             Some(OpenOptions::new().create(true).append(true).open(p)?)
         } else {

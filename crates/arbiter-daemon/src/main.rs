@@ -1025,10 +1025,15 @@ fn run_engine(
     }
 
     let mono_origin = Instant::now();
+    let audit_opt = if engine_cfg.audit_log_path.trim().is_empty() {
+        None
+    } else {
+        Some(Path::new(engine_cfg.audit_log_path.trim()))
+    };
     let mut coord = ExecutionCoordinator::new(
         engine_cfg.execution_mode,
         engine_cfg.contracts.clone(),
-        Some(Path::new(&engine_cfg.audit_log_path)),
+        audit_opt,
     )?;
 
     let eff_ledger_str = if !ledger_state_cli.trim().is_empty() {
