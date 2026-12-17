@@ -1,0 +1,42 @@
+# Arbiter Open-Source Multi-Venue Engine Configuration (Reference Sample Config)
+# NOTE: Zero API keys, secrets, or proprietary strategy parameters belong in this file.
+# Set venue credentials strictly via environment variables (e.g. ARBITER_KRAKEN_API_KEY, ARBITER_IBKR_PORT).
+# Strategy binaries live outside this repository and are loaded dynamically from `$ARBITER_STRATEGIES_DIR`.
+
+execution_mode = "paper"
+quant_builder_url = "http://127.0.0.1:8090"
+quant_builder_repo_dir = "../quant-builder"
+auto_sync_quant_builder = true
+audit_log_path = "runtime/audit_events.jsonl"
+
+[[contracts]]
+contract_id = 101
+venue = "KRAKEN"
+symbol = "XXBTZUSD"
+sec_type = "spot"
+currency = "USD"
+multiplier = 1.0
+taker_fee_bps = 10.0
+maker_fee_bps = 4.0
+
+[[contracts]]
+contract_id = 102
+venue = "BITSTAMP"
+symbol = "BTCUSD"
+sec_type = "spot"
+currency = "USD"
+multiplier = 1.0
+taker_fee_bps = 12.0
+maker_fee_bps = 5.0
+
+[[contracts]]
+contract_id = 201
+venue = "YAHOO235"
+symbol = "SPY"
+sec_type = "equity"
+currency = "USD"
+multiplier = 1.0
+taker_fee_bps = 0.0
+maker_fee_bps = 0.0
+min_commission_usd = 1.0
+per_share_commission_usd = 0.005

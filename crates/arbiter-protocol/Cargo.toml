@@ -1,0 +1,15 @@
+[package]
+name = "arbiter-protocol"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "ABI-stable wire protocol, L2 order-book types, atomic multi-leg intents, and Quant Builder model locks for Arbiter"
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+bincode.workspace = true
+sha2.workspace = true
+hex.workspace = true

@@ -1,0 +1,12 @@
+[package]
+name = "sample_strategy_template"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Reference open-source strategy binary showcasing every Arbiter SDK callback, order type, and atomic action (zero proprietary alpha)"
+
+[dependencies]
+anyhow.workspace = true
+serde_json.workspace = true
+arbiter-sdk = { path = "../../crates/arbiter-sdk" }

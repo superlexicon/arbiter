@@ -1,0 +1,27 @@
+# Reference Strategy Bundle Configuration (`strategy.toml`)
+# Place this file alongside your compiled strategy binary inside `$ARBITER_STRATEGIES_DIR/<strategy_id>/`.
+
+strategy_id = "sample_strategy_template"
+binary_name = "sample_strategy_template"
+enabled = true
+
+# Contract IDs from `config/arbiter.toml` routed to this strategy process
+# (101 + 102 enables both the single-leg PostOnly/IOC demo and the 2-leg SubmitAtomicGroup demo)
+contract_ids = [101, 102]
+
+# Optional: pull & hot-reload a SHA-256-locked model manifest from Quant Builder
+# quant_builder_model_id = "MDL-SAMPLE-TEMPLATE"
+
+# Engine-enforced PreTradeRiskGate limits for this isolated strategy process
+max_order_notional_usd = 15000.0
+max_position_notional_usd = 45000.0
+max_daily_drawdown_usd = 1500.0
+max_orders_per_sec = 20
+
+# Custom strategy-specific settings delivered via `StrategyInitContext.params`
+[params]
+maker_offset_bps = 18.0
+maker_clip_qty = 0.05
+maker_ttl_ms = 250
+atomic_demo_spread_bps = 35.0
+telemetry_interval_ticks = 10

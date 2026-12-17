@@ -1,0 +1,36 @@
+# Build artifacts
+/target/
+**/*.rs.bk
+
+# Never track compiled strategy binaries, production model locks, runtime state, or credentials!
+/strategies/
+/binaries/
+/installed_strategies/
+/private_strategies/
+/arbiter-runtime/
+model_lock.json
+*.bin
+*.so
+*.dylib
+*.dll
+*.exe
+*.wasm
+*.a
+*.o
+*.rlib
+.env
+.env.*
+*.secret
+*.key
+*.pem
+/logs/
+/runtime/
+*.jsonl
+*.sock
+*.db
+*.sqlite
+
+# OS / Editor
+.DS_Store
+.vscode/
+.idea/

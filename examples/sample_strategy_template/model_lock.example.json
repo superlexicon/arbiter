@@ -1,0 +1,27 @@
+{
+  "schema_version": 1,
+  "source_repository": "quant-builder",
+  "exported_utc": "2026-12-17 00:00:00Z",
+  "sha256_hash": "skip_dev",
+  "model_id": "MDL-SAMPLE-TEMPLATE",
+  "problem_id": "PS-SAMPLE-01",
+  "theory_version": "v1.0",
+  "title": "Example Model Lock Manifest (Replace sha256_hash with real Quant Builder export in production)",
+  "archetype_id": "toy_template",
+  "memory_regime": "markov",
+  "lifecycle_status": "untested_theoretical",
+  "parameters": {
+    "atomic_demo_spread_bps": 35.0,
+    "maker_offset_bps": 18.0
+  },
+  "parameter_bounds": {
+    "atomic_demo_spread_bps": [
+      5.0,
+      200.0
+    ],
+    "maker_offset_bps": [
+      1.0,
+      100.0
+    ]
+  }
+}
