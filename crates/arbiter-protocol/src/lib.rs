@@ -356,6 +356,9 @@ pub struct StrategyBundleConfig {
     pub contract_ids: Vec<u32>,
     #[serde(default)]
     pub quant_builder_model_id: Option<String>,
+    /// Allocated capital (USD) assigned to this strategy sleeve for return %, Sharpe/Sortino, drawdown %, utilization, and Buy-and-Hold benchmark comparison.
+    #[serde(default = "default_allocated_capital_usd")]
+    pub allocated_capital_usd: f64,
     #[serde(default = "default_max_ord_usd")]
     pub max_order_notional_usd: f64,
     #[serde(default = "default_max_pos_usd")]
@@ -368,11 +371,35 @@ pub struct StrategyBundleConfig {
     pub params: serde_json::Value,
 }
 
+impl StrategyBundleConfig {
+    /// Resolves effective allocated capital (USD), preferring `allocated_capital_usd` if explicitly set,
+    /// or `params.total_fund_capital_usd` if present, falling back to $100,000.
+    pub fn effective_allocated_capital_usd(&self) -> f64 {
+        if (self.allocated_capital_usd - 100_000.0).abs() > 1e-6 && self.allocated_capital_usd > 0.0 {
+            return self.allocated_capital_usd;
+        }
+        if let Some(v) = self
+            .params
+            .get("total_fund_capital_usd")
+            .or_else(|| self.params.get("allocated_capital_usd"))
+            .and_then(|x| x.as_f64())
+        {
+            if v > 0.0 && v.is_finite() {
+                return v;
+            }
+        }
+        self.allocated_capital_usd.max(1_000.0)
+    }
+}
+
 fn default_bin_name() -> String {
     "strategy".to_string()
 }
 fn default_true() -> bool {
     true
+}
+fn default_allocated_capital_usd() -> f64 {
+    100_000.0
 }
 fn default_max_ord_usd() -> f64 {
     25_000.0
@@ -388,6 +415,152 @@ fn default_max_ops() -> u32 {
 }
 fn default_empty_json() -> serde_json::Value {
     serde_json::json!({})
+}
+
+/// Completed round-trip trade record emitted automatically whenever a strategy reduces or closes inventory.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClosedRoundTripTrade {
+    pub trade_id: u64,
+    pub contract_id: u32,
+    pub symbol: String,
+    pub side: String,
+    pub entry_ts_ms: u64,
+    pub exit_ts_ms: u64,
+    pub hold_duration_ms: u64,
+    pub qty: f64,
+    pub entry_avg_price: f64,
+    pub exit_avg_price: f64,
+    pub gross_pnl_usd: f64,
+    pub fees_usd: f64,
+    pub net_pnl_usd: f64,
+    pub net_return_bps: f64,
+    pub equity_after_usd: f64,
+}
+
+/// Downsampled mark-to-market equity curve observation for dashboard charting.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EquityCurvePointSnapshot {
+    pub sample_index: u64,
+    pub ts_ms: u64,
+    pub net_equity_usd: f64,
+    pub running_net_pnl_usd: f64,
+    pub buy_and_hold_pnl_usd: f64,
+    pub drawdown_pct: f64,
+    pub gross_exposure_usd: f64,
+    pub exposure_alloc_pct: f64,
+}
+
+/// Live mark-to-market breakdown for a single open contract sleeve inside a strategy.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OpenPositionDetail {
+    pub contract_id: u32,
+    pub venue: String,
+    pub symbol: String,
+    pub side: String,
+    pub qty: f64,
+    pub avg_entry_price: f64,
+    pub current_mid_price: f64,
+    pub notional_usd: f64,
+    pub alloc_pct_of_equity: f64,
+    pub unrealized_gross_pnl_usd: f64,
+    pub unrealized_net_pnl_usd: f64,
+}
+
+/// Institutional risk-adjusted performance and round-trip trade statistics per strategy.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct StrategyTradeStats {
+    pub closed_round_trips: u64,
+    pub atomic_groups_executed: u64,
+    pub filled_leg_orders: u64,
+    pub rejected_orders: u64,
+    pub winning_trades: u64,
+    pub losing_trades: u64,
+    pub win_rate_pct: f64,
+    pub profit_factor: f64,
+    pub avg_trade_net_pnl_usd: f64,
+    pub avg_trade_net_bps: f64,
+    pub avg_win_usd: f64,
+    pub avg_loss_usd: f64,
+    pub avg_hold_duration_sec: f64,
+    pub annualized_sharpe: f64,
+    pub annualized_sortino: f64,
+    pub calmar_ratio: f64,
+    pub max_drawdown_usd: f64,
+    pub max_drawdown_pct: f64,
+    pub current_drawdown_usd: f64,
+    pub current_drawdown_pct: f64,
+    pub time_in_market_pct: f64,
+}
+
+/// Capital utilization, turnover, and execution friction diagnostics per strategy.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct StrategyCapitalEfficiency {
+    pub allocated_capital_usd: f64,
+    pub current_gross_exposure_usd: f64,
+    pub current_net_exposure_usd: f64,
+    pub capital_utilization_pct: f64,
+    pub peak_deployed_notional_usd: f64,
+    pub peak_utilization_pct: f64,
+    pub total_traded_notional_usd: f64,
+    pub turnover_multiple: f64,
+    pub effective_roundtrip_friction_bps: f64,
+    pub fee_drag_pct_of_gross_profit: f64,
+}
+
+/// Complete Quant-Builder-parity investment report for an isolated Arbiter strategy process.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StrategyInvestmentReport {
+    pub strategy_id: String,
+    pub model_id: String,
+    pub model_version: String,
+    pub model_sha256_prefix: String,
+    pub execution_mode: ExecutionMode,
+    pub killed_by_drawdown: bool,
+    pub inception_ts_ms: u64,
+    pub last_update_ts_ms: u64,
+    pub allocated_capital_usd: f64,
+    pub current_equity_usd: f64,
+    pub high_water_mark_equity_usd: f64,
+    pub running_net_pnl_usd: f64,
+    pub running_net_return_pct: f64,
+    pub running_gross_pnl_usd: f64,
+    pub realized_gross_pnl_usd: f64,
+    pub realized_net_pnl_usd: f64,
+    pub unrealized_gross_pnl_usd: f64,
+    pub unrealized_net_pnl_usd: f64,
+    pub total_fees_usd: f64,
+    pub buy_and_hold_pnl_usd: f64,
+    pub buy_and_hold_return_pct: f64,
+    pub net_alpha_vs_buy_and_hold_usd: f64,
+    pub net_alpha_vs_buy_and_hold_pct: f64,
+    pub trade_stats: StrategyTradeStats,
+    pub capital_efficiency: StrategyCapitalEfficiency,
+    pub open_positions: Vec<OpenPositionDetail>,
+    pub custom_telemetry: BTreeMap<String, f64>,
+    pub recent_closed_trades: Vec<ClosedRoundTripTrade>,
+    pub equity_curve: Vec<EquityCurvePointSnapshot>,
+}
+
+/// Portfolio-level multi-strategy fund roll-up published by Arbiter and SuperOracle.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PortfolioInvestmentSnapshot {
+    pub generated_ts_ms: u64,
+    pub execution_mode: ExecutionMode,
+    pub active_strategies: usize,
+    pub total_allocated_capital_usd: f64,
+    pub total_current_equity_usd: f64,
+    pub total_running_net_pnl_usd: f64,
+    pub total_running_net_return_pct: f64,
+    pub total_running_gross_pnl_usd: f64,
+    pub total_fees_usd: f64,
+    pub total_buy_and_hold_pnl_usd: f64,
+    pub total_net_alpha_usd: f64,
+    pub total_gross_exposure_usd: f64,
+    pub total_traded_notional_usd: f64,
+    pub total_closed_round_trips: u64,
+    pub total_filled_leg_orders: u64,
+    pub total_rejected_orders: u64,
+    pub strategies: Vec<StrategyInvestmentReport>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

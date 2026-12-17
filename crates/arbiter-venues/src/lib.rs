@@ -304,19 +304,23 @@ pub fn fetch_yahoo_235_historical_l2_series(
 
 /// Deterministic multi-venue L2 microstructure simulator for offline engine verification & sample strategy testing.
 pub struct DeterministicMicrostructureFeed {
+    base_epoch_ms: u64,
     step: u64,
 }
 
 impl DeterministicMicrostructureFeed {
     pub fn new() -> Self {
-        Self { step: 0 }
+        Self {
+            base_epoch_ms: now_epoch_ms(),
+            step: 0,
+        }
     }
 
     pub fn next_batch(&mut self, contracts: &[ContractSpec], mono_origin: Instant) -> Vec<OrderBookSnapshot> {
         self.step += 1;
         let k = self.step as f64;
         let recv_ms = mono_origin.elapsed().as_millis() as u64;
-        let ts_ms = now_epoch_ms();
+        let ts_ms = self.base_epoch_ms + self.step * 60_000;
         let mut out = Vec::with_capacity(contracts.len());
 
         let spot_fair = 96_000.0 + 140.0 * (0.19 * k).sin();

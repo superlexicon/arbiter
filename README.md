@@ -21,6 +21,10 @@
 3. **Super Oracle Zero-Sleep Binary Fast Lane (`--feed super-oracle`):**
    - Connects via `SuperOracleFastLaneTap` (`~80 ns` non-blocking `try_send`) to a unified upstream ingestion & broker/bank session gateway, achieving `< 80 µs` median 4-hop tick-to-order latency across separate OS processes while avoiding duplicate broker sessions or API nonce collisions.
 
+4. **Built-In Institutional Investment Analytics, Persistence & Publishing (`arbiter-core` & HTTP/Prometheus):**
+   - Automatically tracks per-strategy and aggregate portfolio investment metrics without strategies writing custom accounting code: **Allocated Capital & Net Return `%`**, **Annualized Sharpe, Sortino & Calmar Ratios**, **Max Drawdown (`%` & `USD`)**, **Closed Round-Trip Win Rate `%`, Profit Factor & Avg Net `bps`**, **Equal-Weight Buy-and-Hold Benchmark & Net Alpha**, **Effective Round-Trip Friction (`bps`), Turnover & Capital Utilization `%`**, **Streaming-Decimated MTM Equity Curve**, and **Closed Round-Trip Trade Blotter**.
+   - Supports atomic JSON ledger persistence across restarts (`--ledger-state`), JSON report export (`--export-report`), and live HTTP JSON + Prometheus exposition (`--metrics-bind 127.0.0.1:9190` serving `/v1/arbiter/portfolio`, `/v1/arbiter/strategies`, `/v1/arbiter/strategies/<id>`, and `/v1/arbiter/metrics`).
+
 ---
 
 ## Workspace Layout

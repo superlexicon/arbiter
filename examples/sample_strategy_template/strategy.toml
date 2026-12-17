@@ -12,6 +12,10 @@ contract_ids = [101, 102]
 # Optional: pull & hot-reload a SHA-256-locked model manifest from Quant Builder
 # quant_builder_model_id = "MDL-SAMPLE-TEMPLATE"
 
+# Allocated sleeve capital (USD) used by Arbiter to compute return %, Sharpe/Sortino/Calmar,
+# Max Drawdown %, Capital Utilization, and equal-weight Buy-and-Hold benchmark Alpha
+allocated_capital_usd = 100000.0
+
 # Engine-enforced PreTradeRiskGate limits for this isolated strategy process
 max_order_notional_usd = 15000.0
 max_position_notional_usd = 45000.0

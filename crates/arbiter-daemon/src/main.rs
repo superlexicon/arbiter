@@ -1,11 +1,13 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io::BufReader;
+use std::io::{BufRead, BufReader, Write};
+use std::net::TcpListener;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, RwLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -15,7 +17,7 @@ use arbiter_protocol::*;
 use arbiter_sdk::pull_latest_model_from_quant_builder;
 use arbiter_venues::{
     check_env_credentials, fetch_kraken_live_l2_book, fetch_yahoo_235_historical_l2_series,
-    fetch_yahoo_235_live_book, DeterministicMicrostructureFeed, SuperOracleFastLaneTap,
+    fetch_yahoo_235_live_book, now_epoch_ms, DeterministicMicrostructureFeed, SuperOracleFastLaneTap,
 };
 use clap::{Parser, Subcommand, ValueEnum};
 use serde::{Deserialize, Serialize};
@@ -33,6 +35,10 @@ pub struct EngineConfig {
     pub auto_sync_quant_builder: bool,
     #[serde(default = "default_audit_log")]
     pub audit_log_path: String,
+    #[serde(default)]
+    pub ledger_state_path: String,
+    #[serde(default)]
+    pub metrics_bind: String,
     pub contracts: Vec<ContractSpec>,
 }
 
@@ -102,6 +108,12 @@ enum Commands {
         max_cycles: u64,
         #[arg(long, default_value_t = 35)]
         cycle_sleep_ms: u64,
+        #[arg(long, default_value = "", help = "Optional HTTP bind address (e.g. 127.0.0.1:9190) serving JSON investment reports & Prometheus /metrics")]
+        metrics_bind: String,
+        #[arg(long, default_value = "", help = "Optional JSON path to persist & reload per-strategy ledgers, blotters, and equity curves across restarts")]
+        ledger_state: String,
+        #[arg(long, default_value = "", help = "Optional JSON file path to export the full PortfolioInvestmentSnapshot report")]
+        export_report: String,
     },
     /// Measure real hardware tick-to-order latency (µs) across Super Oracle -> Arbiter -> Strategy Binary -> Risk Gate -> Super Oracle
     BenchOracleLatency {
@@ -161,6 +173,7 @@ enum ChildEvent {
     OracleDisconnected,
 }
 
+#[allow(dead_code)]
 struct SupervisedStrategyProc {
     config: StrategyBundleConfig,
     folder_path: PathBuf,
@@ -420,8 +433,11 @@ fn scan_and_reconcile_strategies(
         let sid = cfg.strategy_id.clone();
         seen_enabled.insert(sid.clone());
 
-        coord.register_strategy_limits(
-            &sid,
+        let existing_lock = fs::read_to_string(folder.join("model_lock.json"))
+            .ok()
+            .and_then(|s| serde_json::from_str::<QuantModelLock>(&s).ok());
+        coord.configure_strategy_profile(
+            &cfg,
             StrategyRiskLimits {
                 max_order_notional_usd: cfg.max_order_notional_usd,
                 max_position_notional_usd: cfg.max_position_notional_usd,
@@ -429,6 +445,7 @@ fn scan_and_reconcile_strategies(
                 max_orders_per_sec: cfg.max_orders_per_sec,
                 max_quote_age_ms: 8_000,
             },
+            existing_lock.as_ref(),
         );
 
         let bin_path = folder.join(&cfg.binary_name);
@@ -455,6 +472,7 @@ fn scan_and_reconcile_strategies(
                                     new_lock.model_id, new_lock.theory_version, sid
                                 );
                                 proc_entry.model_sha256 = Some(new_lock.sha256_hash.clone());
+                                coord.update_strategy_model_metadata(&sid, &new_lock);
                                 let _ = proc_entry.send(&EngineToStrategyMsg::ModelHotReload {
                                     model_lock: new_lock,
                                 });
@@ -468,6 +486,11 @@ fn scan_and_reconcile_strategies(
         if !active_procs.contains_key(&sid) {
             match spawn_strategy_bundle(&folder, cfg, engine_cfg, &coord.contracts, tx_events.clone()) {
                 Ok(proc_handle) => {
+                    if let Ok(raw_l) = fs::read_to_string(proc_handle.folder_path.join("model_lock.json")) {
+                        if let Ok(lk) = serde_json::from_str::<QuantModelLock>(&raw_l) {
+                            coord.update_strategy_model_metadata(&sid, &lk);
+                        }
+                    }
                     active_procs.insert(sid, proc_handle);
                 }
                 Err(e) => {
@@ -855,6 +878,122 @@ fn run_causal_bar_sequence(
     processed
 }
 
+struct PublishedMetricsCache {
+    portfolio: PortfolioInvestmentSnapshot,
+    prometheus_text: String,
+}
+
+fn spawn_metrics_http_server(bind_addr: &str, cache: Arc<RwLock<PublishedMetricsCache>>) -> Result<()> {
+    let listener = TcpListener::bind(bind_addr)
+        .with_context(|| format!("bind Arbiter HTTP metrics server on {bind_addr}"))?;
+    info!(
+        "Arbiter Investment Analytics & Prometheus HTTP API listening on http://{} (/v1/arbiter/portfolio, /v1/arbiter/strategies, /v1/arbiter/metrics)",
+        bind_addr
+    );
+    thread::Builder::new()
+        .name("arbiter-metrics-http".into())
+        .spawn(move || {
+            for incoming in listener.incoming().flatten() {
+                let _ = incoming.set_read_timeout(Some(Duration::from_secs(2)));
+                let _ = incoming.set_write_timeout(Some(Duration::from_secs(2)));
+                let mut rdr = BufReader::new(&incoming);
+                let mut req_line = String::new();
+                if rdr.read_line(&mut req_line).is_err() {
+                    continue;
+                }
+                let raw_path = req_line.split_whitespace().nth(1).unwrap_or("/");
+                let path = raw_path.split('?').next().unwrap_or("/");
+
+                let Ok(guard) = cache.read() else { continue };
+                let (status, content_type, body) = match path {
+                    "/metrics" | "/v1/arbiter/metrics" => (
+                        "200 OK",
+                        "text/plain; version=0.0.4; charset=utf-8",
+                        guard.prometheus_text.clone(),
+                    ),
+                    "/" | "/v1/arbiter/status" | "/v1/arbiter/portfolio" => (
+                        "200 OK",
+                        "application/json; charset=utf-8",
+                        serde_json::to_string_pretty(&guard.portfolio).unwrap_or_else(|_| "{}".into()),
+                    ),
+                    "/v1/arbiter/strategies" => (
+                        "200 OK",
+                        "application/json; charset=utf-8",
+                        serde_json::to_string_pretty(&guard.portfolio.strategies)
+                            .unwrap_or_else(|_| "[]".into()),
+                    ),
+                    p if p.starts_with("/v1/arbiter/strategies/") => {
+                        let sid = p.trim_start_matches("/v1/arbiter/strategies/").trim_matches('/');
+                        if let Some(found) = guard.portfolio.strategies.iter().find(|s| s.strategy_id == sid) {
+                            (
+                                "200 OK",
+                                "application/json; charset=utf-8",
+                                serde_json::to_string_pretty(found).unwrap_or_else(|_| "{}".into()),
+                            )
+                        } else {
+                            (
+                                "404 Not Found",
+                                "application/json; charset=utf-8",
+                                serde_json::json!({"error": format!("strategy '{}' not found", sid)}).to_string(),
+                            )
+                        }
+                    }
+                    _ => (
+                        "404 Not Found",
+                        "application/json; charset=utf-8",
+                        serde_json::json!({"error": "unknown route", "routes": ["/v1/arbiter/portfolio", "/v1/arbiter/strategies", "/v1/arbiter/strategies/<id>", "/v1/arbiter/metrics"]}).to_string(),
+                    ),
+                };
+                drop(guard);
+
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let mut stream = incoming;
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+        })?;
+    Ok(())
+}
+
+fn sync_published_metrics_and_checkpoints(
+    coord: &ExecutionCoordinator,
+    metrics_cache: &Option<Arc<RwLock<PublishedMetricsCache>>>,
+    ledger_path: Option<&Path>,
+    export_report_path: Option<&Path>,
+) {
+    let ts_now = now_epoch_ms();
+    if metrics_cache.is_some() || export_report_path.is_some() {
+        let snap = coord.portfolio_investment_snapshot(ts_now);
+        if let Some(exp_p) = export_report_path {
+            if let Some(parent) = exp_p.parent() {
+                if !parent.as_os_str().is_empty() {
+                    let _ = fs::create_dir_all(parent);
+                }
+            }
+            if let Ok(json_bytes) = serde_json::to_vec_pretty(&snap) {
+                let tmp = exp_p.with_extension("json.tmp");
+                if fs::write(&tmp, json_bytes).is_ok() {
+                    let _ = fs::rename(&tmp, exp_p);
+                }
+            }
+        }
+        if let Some(ref c) = metrics_cache {
+            let prom = coord.render_prometheus_metrics(ts_now);
+            if let Ok(mut w) = c.write() {
+                w.portfolio = snap;
+                w.prometheus_text = prom;
+            }
+        }
+    }
+    if let Some(lp) = ledger_path {
+        let _ = coord.save_ledger_snapshot(lp);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn run_engine(
     config_path: &Path,
     strategies_dir: &Path,
@@ -865,6 +1004,9 @@ fn run_engine(
     yahoo_warmup_range: &str,
     max_cycles: u64,
     cycle_sleep_ms: u64,
+    metrics_bind_cli: &str,
+    ledger_state_cli: &str,
+    export_report_cli: &str,
 ) -> Result<()> {
     let raw_cfg = fs::read_to_string(config_path)
         .with_context(|| format!("read engine config {}", config_path.display()))?;
@@ -888,6 +1030,49 @@ fn run_engine(
         engine_cfg.contracts.clone(),
         Some(Path::new(&engine_cfg.audit_log_path)),
     )?;
+
+    let eff_ledger_str = if !ledger_state_cli.trim().is_empty() {
+        ledger_state_cli.trim()
+    } else {
+        engine_cfg.ledger_state_path.trim()
+    };
+    let ledger_path_opt = if eff_ledger_str.is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(eff_ledger_str))
+    };
+    let mut restored_persisted_ledger = false;
+    if let Some(ref lp) = ledger_path_opt {
+        if matches!(feed, FeedSource::Live | FeedSource::SuperOracle) {
+            if coord.load_ledger_snapshot(lp)? {
+                restored_persisted_ledger = true;
+                info!("Restored persisted strategy ledgers & closed trade blotters from {}", lp.display());
+            }
+        }
+    }
+
+    let export_report_opt = if export_report_cli.trim().is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(export_report_cli.trim()))
+    };
+
+    let eff_bind = if !metrics_bind_cli.trim().is_empty() {
+        metrics_bind_cli.trim()
+    } else {
+        engine_cfg.metrics_bind.trim()
+    };
+    let metrics_cache: Option<Arc<RwLock<PublishedMetricsCache>>> = if !eff_bind.is_empty() {
+        let ts0 = now_epoch_ms();
+        let c = Arc::new(RwLock::new(PublishedMetricsCache {
+            portfolio: coord.portfolio_investment_snapshot(ts0),
+            prometheus_text: coord.render_prometheus_metrics(ts0),
+        }));
+        spawn_metrics_http_server(eff_bind, c.clone())?;
+        Some(c)
+    } else {
+        None
+    };
 
     let (tx_events, rx_events) = mpsc::channel::<ChildEvent>();
     let mut active_procs: HashMap<String, SupervisedStrategyProc> = HashMap::new();
@@ -989,6 +1174,12 @@ fn run_engine(
                     &tx_events,
                     now_ms,
                 );
+                sync_published_metrics_and_checkpoints(
+                    &coord,
+                    &metrics_cache,
+                    ledger_path_opt.as_deref(),
+                    export_report_opt.as_deref(),
+                );
                 last_reconcile = Instant::now();
             }
 
@@ -1019,8 +1210,11 @@ fn run_engine(
                 0,
             );
             coord.mode = saved_mode;
+            if !restored_persisted_ledger {
+                coord.anchor_forward_inception(now_epoch_ms());
+            }
             info!(
-                "Pre-warmed strategies across {} completed historical 23/5 bars (0 historical trades executed; starting live $0.00 forward book now!)",
+                "Pre-warmed strategies across {} completed historical 23/5 bars (0 historical trades executed; live forward book active!)",
                 w_cnt
             );
         }
@@ -1038,6 +1232,12 @@ fn run_engine(
                     &mut active_procs,
                     &tx_events,
                     now_ms,
+                );
+                sync_published_metrics_and_checkpoints(
+                    &coord,
+                    &metrics_cache,
+                    ledger_path_opt.as_deref(),
+                    export_report_opt.as_deref(),
                 );
                 last_reconcile = Instant::now();
             }
@@ -1088,6 +1288,9 @@ fn run_engine(
                 thread::sleep(Duration::from_millis(cycle_sleep_ms - 15));
                 drain_strategy_events(&rx_events, &mut coord, &mut active_procs, mono_origin);
             }
+            if metrics_cache.is_some() {
+                sync_published_metrics_and_checkpoints(&coord, &metrics_cache, None, None);
+            }
 
             if max_cycles > 0 && cycle >= max_cycles {
                 break;
@@ -1095,44 +1298,18 @@ fn run_engine(
         }
     }
 
-    // Final summary table across all supervised strategy binaries
-    println!("\n================== ARBITER STRATEGY PORTFOLIO SUMMARY ==================");
-    let mut ids: Vec<String> = coord.ledgers.keys().cloned().collect();
-    ids.sort();
-    for sid in ids {
-        let led = &coord.ledgers[&sid];
-        let net = led.running_net_pnl_usd(&coord.books, &coord.contracts);
-        let unreal = led.unrealized_pnl_usd(&coord.books, &coord.contracts);
-        let model_tag = active_procs
-            .get(&sid)
-            .and_then(|p| p.config.quant_builder_model_id.as_deref())
-            .unwrap_or("none");
-        println!(
-            "  {:28} | Model={:28} | Fills={:3} | Rejects={:2} | RealizedGross={:+9.2} | Unreal={:+8.2} | Fees={:7.2} | NetPnL={:+9.2}",
-            sid, model_tag, led.filled_orders, led.rejected_orders, led.realized_gross_pnl_usd, unreal, led.total_fees_usd, net
-        );
-        if led.positions_by_contract.len() > 1 {
-            let mut cids: Vec<u32> = led.positions_by_contract.keys().copied().collect();
-            cids.sort();
-            let mut open_legs = Vec::new();
-            for cid in cids {
-                let pos = led.positions_by_contract[&cid];
-                if pos.abs() > 1e-6 {
-                    let sym = coord
-                        .contracts
-                        .get(&cid)
-                        .map(|c| c.symbol.as_str())
-                        .unwrap_or("?");
-                    let mid = coord.books.get(&cid).and_then(|b| b.mid_price()).unwrap_or(0.0);
-                    open_legs.push(format!("{}:{:+.0}sh@${:.2}", sym, pos, mid));
-                }
-            }
-            if !open_legs.is_empty() {
-                println!("      └─ Open Sleeve Positions : {}", open_legs.join(", "));
-            }
-        }
-    }
-    println!("========================================================================");
+    sync_published_metrics_and_checkpoints(
+        &coord,
+        &metrics_cache,
+        if matches!(feed, FeedSource::Live | FeedSource::SuperOracle) {
+            ledger_path_opt.as_deref()
+        } else {
+            None
+        },
+        export_report_opt.as_deref(),
+    );
+
+    println!("{}", coord.format_investment_scorecard_table(now_epoch_ms()));
 
     for (_, mut p) in active_procs {
         p.graceful_stop();
@@ -1262,8 +1439,13 @@ fn list_installed_strategies(strategies_dir: &Path) -> Result<()> {
             .map(|m| format!("{} ({}) [{}]", m.model_id, m.theory_version, &m.sha256_hash[..10]))
             .unwrap_or_else(|| "none".to_string());
         println!(
-            "  • {:28} | enabled={:5} | bin_ok={:5} | contracts={:?} | quant_model={}",
-            cfg.strategy_id, cfg.enabled, bin_ok, cfg.contract_ids, lock_info
+            "  • {:28} | enabled={:5} | bin_ok={:5} | capital=${:9.0} | contracts={:?} | quant_model={}",
+            cfg.strategy_id,
+            cfg.enabled,
+            bin_ok,
+            cfg.effective_allocated_capital_usd(),
+            cfg.contract_ids,
+            lock_info
         );
     }
     Ok(())
@@ -1462,6 +1644,9 @@ fn bench_super_oracle_roundtrip_latency(
             "",
             0,
             0,
+            "",
+            "",
+            "",
         )
     });
 
@@ -1610,6 +1795,9 @@ fn main() -> Result<()> {
             yahoo_warmup_range,
             max_cycles,
             cycle_sleep_ms,
+            metrics_bind,
+            ledger_state,
+            export_report,
         } => run_engine(
             &config,
             &strategies_dir,
@@ -1620,6 +1808,9 @@ fn main() -> Result<()> {
             &yahoo_warmup_range,
             max_cycles,
             cycle_sleep_ms,
+            &metrics_bind,
+            &ledger_state,
+            &export_report,
         ),
         Commands::BenchOracleLatency {
             config,
