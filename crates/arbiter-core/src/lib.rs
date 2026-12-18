@@ -94,6 +94,8 @@ pub struct StrategyAccountLedger {
     pub realized_closed_fees_usd: f64,
     pub total_fees_usd: f64,
     #[serde(default)]
+    pub total_ticket_commissions_usd: f64,
+    #[serde(default)]
     pub total_traded_notional_usd: f64,
     #[serde(default)]
     pub peak_deployed_notional_usd: f64,
@@ -180,6 +182,7 @@ impl StrategyAccountLedger {
             realized_gross_pnl_usd: 0.0,
             realized_closed_fees_usd: 0.0,
             total_fees_usd: 0.0,
+            total_ticket_commissions_usd: 0.0,
             total_traded_notional_usd: 0.0,
             peak_deployed_notional_usd: 0.0,
             peak_net_pnl_usd: 0.0,
@@ -248,6 +251,7 @@ impl StrategyAccountLedger {
         self.realized_gross_pnl_usd = 0.0;
         self.realized_closed_fees_usd = 0.0;
         self.total_fees_usd = 0.0;
+        self.total_ticket_commissions_usd = 0.0;
         self.total_traded_notional_usd = 0.0;
         self.peak_deployed_notional_usd = 0.0;
         self.peak_net_pnl_usd = 0.0;
@@ -277,6 +281,7 @@ impl StrategyAccountLedger {
         self.equity_curve.clear();
         self.curve_stride = 1;
         self.curve_obs_counter = 0;
+        self.order_timestamps_ms.clear();
     }
 
     pub fn benchmark_contract_ids(&self, contracts: &HashMap<u32, ContractSpec>) -> Vec<u32> {
@@ -478,7 +483,7 @@ impl StrategyAccountLedger {
         fee_usd: f64,
         multiplier: f64,
     ) {
-        self.apply_fill_with_context(contract_id, "", side, fill_qty, fill_price, fee_usd, multiplier, 0, None);
+        self.apply_fill_with_context(contract_id, "", side, fill_qty, fill_price, fee_usd, 0.0, multiplier, 0, None);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -490,6 +495,7 @@ impl StrategyAccountLedger {
         fill_qty: f64,
         fill_price: f64,
         fee_usd: f64,
+        ticket_comm_usd: f64,
         multiplier: f64,
         ts_ms: u64,
         mtm_unrealized_after_hint: Option<f64>,
@@ -505,6 +511,7 @@ impl StrategyAccountLedger {
         }
 
         self.total_fees_usd += fee_usd;
+        self.total_ticket_commissions_usd += ticket_comm_usd;
         self.total_traded_notional_usd += fill_qty * fill_price * multiplier;
         self.filled_orders += 1;
 
@@ -784,6 +791,43 @@ impl StrategyAccountLedger {
             0.0
         };
 
+        // Compute 5-tier minimum portfolio size diagnostics across the strategy's underlying basket
+        let mut one_lot_basket_usd = 0.0;
+        let mut min_vol_parity_usd = 0.0;
+        let mut min_dma_eff_usd = 0.0;
+        for cid in self.benchmark_contract_ids(contracts) {
+            let mult = contracts.get(&cid).map(|c| c.multiplier).unwrap_or(1.0);
+            let min_comm = contracts.get(&cid).map(|c| c.min_commission_usd).unwrap_or(0.0);
+            let px = books
+                .get(&cid)
+                .and_then(|b| b.mid_price())
+                .or_else(|| self.benchmark_anchor_prices.get(&cid).copied())
+                .unwrap_or(0.0);
+            if px > 0.0 {
+                let one_lot = px * mult;
+                one_lot_basket_usd += one_lot;
+                let sleeve_vol_parity = one_lot / 0.12;
+                let sleeve_dma_eff = if min_comm > 0.0 {
+                    (min_comm / 0.0001) / 0.45
+                } else {
+                    sleeve_vol_parity
+                };
+                min_vol_parity_usd += sleeve_vol_parity;
+                min_dma_eff_usd += sleeve_vol_parity.max(sleeve_dma_eff);
+            }
+        }
+        let mech_cash_floor_usd = if peak_dep > 0.0 {
+            (peak_dep + max_dd_usd) * 1.20
+        } else {
+            one_lot_basket_usd * 1.20
+        };
+        let mech_reg_t_floor_usd = if peak_dep > 0.0 {
+            (0.50 * peak_dep + max_dd_usd) * 1.25
+        } else {
+            (0.50 * one_lot_basket_usd) * 1.25
+        };
+        let net_ex_ticket_usd = running_net + self.total_ticket_commissions_usd;
+
         let mut open_positions = Vec::new();
         let mut sorted_cids: Vec<u32> = self.positions_by_contract.keys().copied().collect();
         sorted_cids.sort();
@@ -928,6 +972,13 @@ impl StrategyAccountLedger {
                 turnover_multiple: round3(self.total_traded_notional_usd / alloc_cap),
                 effective_roundtrip_friction_bps: round2(eff_rt_bps),
                 fee_drag_pct_of_gross_profit: round2(fee_drag_pct),
+                total_ticket_commissions_usd: round2(self.total_ticket_commissions_usd),
+                net_pnl_ex_ticket_commission_usd: round2(net_ex_ticket_usd),
+                one_lot_basket_notional_usd: round2(one_lot_basket_usd),
+                mechanical_min_cash_portfolio_usd: round2(mech_cash_floor_usd),
+                mechanical_reg_t_margin_portfolio_usd: round2(mech_reg_t_floor_usd),
+                min_vol_parity_portfolio_usd: round2(min_vol_parity_usd),
+                min_dma_fee_efficient_portfolio_usd: round2(min_dma_eff_usd),
             },
             open_positions,
             custom_telemetry: self.custom_telemetry.clone(),
@@ -1186,6 +1237,10 @@ impl ExecutionCoordinator {
             ("arbiter_strategy_time_in_market_pct", "gauge", "Percentage of active market bars with open inventory", |r| r.trade_stats.time_in_market_pct),
             ("arbiter_strategy_capital_utilization_pct", "gauge", "Current gross notional exposure as percentage of equity", |r| r.capital_efficiency.capital_utilization_pct),
             ("arbiter_strategy_effective_rt_friction_bps", "gauge", "Realized all-in round-trip fee and commission friction in bps", |r| r.capital_efficiency.effective_roundtrip_friction_bps),
+            ("arbiter_strategy_net_pnl_ex_ticket_usd", "gauge", "Running net PnL after spread/venue bps fees before flat DMA ticket minimums", |r| r.capital_efficiency.net_pnl_ex_ticket_commission_usd),
+            ("arbiter_strategy_min_cash_portfolio_usd", "gauge", "Observed mechanical 100%-cash minimum portfolio size (peak deployed + max DD + 20% buffer)", |r| r.capital_efficiency.mechanical_min_cash_portfolio_usd),
+            ("arbiter_strategy_min_vol_parity_portfolio_usd", "gauge", "Minimum portfolio size for whole-lot volatility-parity sizing ($0-ticket broker)", |r| r.capital_efficiency.min_vol_parity_portfolio_usd),
+            ("arbiter_strategy_min_dma_fee_efficient_portfolio_usd", "gauge", "Minimum portfolio size where DMA ticket minimums drop <= 1.0 bp/leg", |r| r.capital_efficiency.min_dma_fee_efficient_portfolio_usd),
             ("arbiter_strategy_closed_trades_total", "counter", "Total completed round-trip trades", |r| r.trade_stats.closed_round_trips as f64),
             ("arbiter_strategy_filled_orders_total", "counter", "Total filled execution legs", |r| r.trade_stats.filled_leg_orders as f64),
             ("arbiter_strategy_fees_usd_total", "counter", "Total spread/venue fees and DMA commissions paid in USD", |r| r.total_fees_usd),
@@ -1254,12 +1309,23 @@ impl ExecutionCoordinator {
                 r.trade_stats.avg_trade_net_pnl_usd,
             ));
             s.push_str(&format!(
-                "      └─ Efficiency   : Fees=${:7.2} (EffRT={:4.2} bps) | Turnover={:5.2}x | PeakUtil={:5.1}% | TimeInMkt={:5.1}%\n",
+                "      ├─ Efficiency   : Fees=${:7.2} (Ticket=${:.2}, EffRT={:4.2} bps) | NetExTicket=${:+.2} | Turnover={:5.2}x | PeakDep=${:.2} ({:4.1}%) | TimeInMkt={:4.1}%\n",
                 r.total_fees_usd,
+                r.capital_efficiency.total_ticket_commissions_usd,
                 r.capital_efficiency.effective_roundtrip_friction_bps,
+                r.capital_efficiency.net_pnl_ex_ticket_commission_usd,
                 r.capital_efficiency.turnover_multiple,
+                r.capital_efficiency.peak_deployed_notional_usd,
                 r.capital_efficiency.peak_utilization_pct,
                 r.trade_stats.time_in_market_pct,
+            ));
+            s.push_str(&format!(
+                "      └─ MinPortfolio : 1LotBasket=${:.2} | MechCashFloor=${:.2} (RegT=${:.2}) | VolParityFloor=${:.2} | DmaFeeOptimal=${:.2}\n",
+                r.capital_efficiency.one_lot_basket_notional_usd,
+                r.capital_efficiency.mechanical_min_cash_portfolio_usd,
+                r.capital_efficiency.mechanical_reg_t_margin_portfolio_usd,
+                r.capital_efficiency.min_vol_parity_portfolio_usd,
+                r.capital_efficiency.min_dma_fee_efficient_portfolio_usd,
             ));
             if !r.open_positions.is_empty() {
                 let legs: Vec<String> = r
@@ -1390,7 +1456,8 @@ impl ExecutionCoordinator {
                     if crosses && !is_shadow {
                         let fill_px = lmt;
                         let fill_qty = ro.remaining_qty;
-                        let fee_usd = cspec.compute_fee_usd(fill_qty, fill_px, true);
+                        let (ad_val, ticket_comm) = cspec.compute_fee_breakdown(fill_qty, fill_px, true);
+                        let fee_usd = ad_val + ticket_comm;
                         if let Some(led) = self.ledgers.get_mut(&ro.strategy_id) {
                             led.apply_fill_with_context(
                                 cid,
@@ -1399,6 +1466,7 @@ impl ExecutionCoordinator {
                                 fill_qty,
                                 fill_px,
                                 fee_usd,
+                                ticket_comm,
                                 cspec.multiplier,
                                 market_ts_ms,
                                 None,
@@ -1509,19 +1577,21 @@ impl ExecutionCoordinator {
             return Err("Strategy halted by rolling drawdown kill-switch".to_string());
         }
 
-        // Token-bucket 1-second sliding window rate limit
-        while let Some(&front) = led.order_timestamps_ms.front() {
-            if now_mono_ms.saturating_sub(front) > 1_000 {
-                led.order_timestamps_ms.pop_front();
-            } else {
-                break;
+        // Token-bucket 1-second sliding window rate limit (skipped in Shadow historical warmup; self-heals on clock resets)
+        if !matches!(self.mode, ExecutionMode::Shadow) {
+            while let Some(&front) = led.order_timestamps_ms.front() {
+                if front > now_mono_ms || now_mono_ms.saturating_sub(front) > 1_000 {
+                    led.order_timestamps_ms.pop_front();
+                } else {
+                    break;
+                }
             }
-        }
-        if led.order_timestamps_ms.len() >= lim.max_orders_per_sec as usize {
-            return Err(format!(
-                "Order rate limit exceeded ({}/sec)",
-                lim.max_orders_per_sec
-            ));
+            if led.order_timestamps_ms.len() >= lim.max_orders_per_sec as usize {
+                return Err(format!(
+                    "Order rate limit exceeded ({}/sec)",
+                    lim.max_orders_per_sec
+                ));
+            }
         }
 
         let cur_pos = led.positions_by_contract.get(&intent.contract_id).copied().unwrap_or(0.0);
@@ -1739,10 +1809,6 @@ impl ExecutionCoordinator {
             }
         };
 
-        if let Some(led) = self.ledgers.get_mut(strategy_id) {
-            led.order_timestamps_ms.push_back(now_mono_ms);
-        }
-
         if matches!(self.mode, ExecutionMode::Shadow) {
             let rep = OrderStatusReport {
                 engine_order_id: eid,
@@ -1761,6 +1827,10 @@ impl ExecutionCoordinator {
             };
             self.write_audit(now_mono_ms, "shadow_signal", strategy_id, serde_json::json!(rep));
             return rep;
+        }
+
+        if let Some(led) = self.ledgers.get_mut(strategy_id) {
+            led.order_timestamps_ms.push_back(now_mono_ms);
         }
 
         // Check if PostOnly / passive Limit rests on book vs sweeps immediately
@@ -1855,7 +1925,8 @@ impl ExecutionCoordinator {
                     };
                 }
             }
-            let fee_usd = cspec.compute_fee_usd(filled_q, vwap, false);
+            let (ad_val, ticket_comm) = cspec.compute_fee_breakdown(filled_q, vwap, false);
+            let fee_usd = ad_val + ticket_comm;
             let market_ts_ms = if book.exchange_ts_ms > 0 {
                 book.exchange_ts_ms
             } else {
@@ -1871,6 +1942,7 @@ impl ExecutionCoordinator {
                     filled_q,
                     vwap,
                     fee_usd,
+                    ticket_comm,
                     cspec.multiplier,
                     market_ts_ms,
                     None,
@@ -2251,5 +2323,71 @@ mod tests {
         assert!(coord2.load_ledger_snapshot(&tmp_ledger).unwrap());
         let _ = fs::remove_file(&tmp_ledger);
         assert_eq!(coord2.ledgers["test_eq_sleeve"].closed_round_trips, 1);
+        assert!(rep.capital_efficiency.mechanical_min_cash_portfolio_usd > 450.0);
+        assert!(rep.capital_efficiency.min_dma_fee_efficient_portfolio_usd > 20_000.0);
+    }
+
+    #[test]
+    fn test_shadow_warmup_epoch_timestamps_never_poison_live_rate_limiter() {
+        let mut coord = ExecutionCoordinator::new(ExecutionMode::Shadow, sample_contracts(), None).unwrap();
+        coord.register_strategy_limits(
+            "eq_live",
+            StrategyRiskLimits {
+                max_order_notional_usd: 50_000.0,
+                max_position_notional_usd: 150_000.0,
+                max_daily_drawdown_usd: 10_000.0,
+                max_orders_per_sec: 3,
+                max_quote_age_ms: 8_000,
+            },
+        );
+        // 1. Historical Shadow warmup with 1.8e12 UTC epoch timestamps
+        for k in 0..20u64 {
+            let epoch_ms = 1_797_500_000_000 + k * 300_000;
+            coord.on_market_book(make_book(101, 95_000.0, 2.0, 95_020.0, 2.0, epoch_ms), epoch_ms);
+            let reps = coord.process_strategy_action(
+                "eq_live",
+                StrategyAction::SubmitSingle {
+                    order: OrderIntent {
+                        client_order_id: k + 1,
+                        contract_id: 101,
+                        side: Side::Buy,
+                        order_type: OrderType::Ioc,
+                        qty: 0.01,
+                        limit_price: None,
+                        ttl_ms: None,
+                        tag: "warmup_sig".into(),
+                    },
+                },
+                epoch_ms,
+            );
+            assert_eq!(reps[0].state, OrderLifecycleState::Accepted);
+        }
+
+        // 2. Transition to live Paper mode with small Instant::elapsed() monotonic timestamps (1_500..25_000 ms)
+        coord.mode = ExecutionMode::Paper;
+        coord.anchor_forward_inception(1_797_600_000_000);
+        for step in 0..10u64 {
+            let mono_ms = 1_500 + step * 2_000; // 1 order every 2 seconds (well under 3/sec cap)
+            coord.on_market_book(make_book(101, 95_000.0, 2.0, 95_020.0, 2.0, mono_ms), mono_ms);
+            let side = if step % 2 == 0 { Side::Buy } else { Side::Sell };
+            let reps = coord.process_strategy_action(
+                "eq_live",
+                StrategyAction::SubmitSingle {
+                    order: OrderIntent {
+                        client_order_id: 100 + step,
+                        contract_id: 101,
+                        side,
+                        order_type: OrderType::Ioc,
+                        qty: 0.01,
+                        limit_price: None,
+                        ttl_ms: None,
+                        tag: "live_sig".into(),
+                    },
+                },
+                mono_ms,
+            );
+            assert_eq!(reps[0].state, OrderLifecycleState::Filled, "step {step} falsely vetoed");
+        }
+        assert_eq!(coord.ledgers["eq_live"].rejected_orders, 0);
     }
 }

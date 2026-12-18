@@ -148,7 +148,55 @@ fn build_equity_nbbo_book(
     }
 }
 
+/// Fetches a live L2 order book directly from Bitstamp's public v2 Order Book API (zero API key required).
+pub fn fetch_bitstamp_live_l2_book(contract: &ContractSpec, mono_origin: Instant) -> Result<OrderBookSnapshot> {
+    let pair = contract.symbol.to_ascii_lowercase();
+    let url = format!("https://www.bitstamp.net/api/v2/order_book/{}/", pair);
+    let resp: serde_json::Value = ureq::get(&url)
+        .timeout(std::time::Duration::from_secs(4))
+        .call()
+        .context("Bitstamp public order_book HTTP call")?
+        .into_json()?;
+
+    let parse_side = |arr_val: Option<&serde_json::Value>| -> Vec<BookLevel> {
+        let mut out = Vec::with_capacity(10);
+        if let Some(arr) = arr_val.and_then(|x| x.as_array()) {
+            for row in arr.iter().take(10) {
+                if let Some(items) = row.as_array() {
+                    let px = items
+                        .first()
+                        .and_then(|v| v.as_str())
+                        .and_then(|s| s.parse::<f64>().ok())
+                        .unwrap_or(0.0);
+                    let sz = items
+                        .get(1)
+                        .and_then(|v| v.as_str())
+                        .and_then(|s| s.parse::<f64>().ok())
+                        .unwrap_or(0.0);
+                    if px > 0.0 && sz > 0.0 {
+                        out.push(BookLevel { price: px, size: sz });
+                    }
+                }
+            }
+        }
+        out
+    };
+
+    Ok(OrderBookSnapshot {
+        contract_id: contract.contract_id,
+        venue: contract.venue.clone(),
+        symbol: contract.symbol.clone(),
+        exchange_ts_ms: now_epoch_ms(),
+        recv_mono_ms: mono_origin.elapsed().as_millis() as u64,
+        bids: parse_side(resp.get("bids")),
+        asks: parse_side(resp.get("asks")),
+        bar_ohlc: None,
+    })
+}
+
 /// Fetches a live `23/5` US Equity/ETF quote from Yahoo Finance and builds a realistic 5-level NBBO ladder.
+/// Sets `bar_ohlc: None` and `exchange_ts_ms: now_epoch_ms()` so two-speed strategies cleanly distinguish
+/// real-time intra-bar streaming quotes from completed historical `5m` OHLC bars.
 pub fn fetch_yahoo_235_live_book(contract: &ContractSpec, mono_origin: Instant) -> Result<OrderBookSnapshot> {
     let url = format!(
         "https://query1.finance.yahoo.com/v8/finance/chart/{}?range=1d&interval=1m&includePrePost=true",
@@ -164,36 +212,28 @@ pub fn fetch_yahoo_235_live_book(contract: &ContractSpec, mono_origin: Instant) 
     let result0 = resp
         .pointer("/chart/result/0")
         .context("Yahoo chart missing result[0]")?;
-    let ts_arr = result0.get("timestamp").and_then(|v| v.as_array());
     let closes = result0
         .pointer("/indicators/quote/0/close")
         .and_then(|v| v.as_array())
         .context("Yahoo chart missing close array")?;
-    let opens = result0.pointer("/indicators/quote/0/open").and_then(|v| v.as_array());
-    let highs = result0.pointer("/indicators/quote/0/high").and_then(|v| v.as_array());
-    let lows = result0.pointer("/indicators/quote/0/low").and_then(|v| v.as_array());
 
-    let (idx, last_px) = closes
+    let last_px = closes
         .iter()
-        .enumerate()
         .rev()
-        .find_map(|(i, v)| v.as_f64().filter(|&p| p > 0.0).map(|p| (i, p)))
-        .context("No positive close price in Yahoo 23/5 response")?;
-
-    let ts_ms = ts_arr
-        .and_then(|a| a.get(idx))
-        .and_then(|v| v.as_u64())
-        .map(|s| s * 1000)
-        .unwrap_or_else(now_epoch_ms);
-    let o = opens.and_then(|a| a.get(idx)).and_then(|v| v.as_f64()).unwrap_or(last_px);
-    let h = highs.and_then(|a| a.get(idx)).and_then(|v| v.as_f64()).unwrap_or(last_px);
-    let l = lows.and_then(|a| a.get(idx)).and_then(|v| v.as_f64()).unwrap_or(last_px);
+        .find_map(|v| v.as_f64().filter(|&p| p.is_finite() && p > 0.0))
+        .or_else(|| {
+            result0
+                .pointer("/meta/regularMarketPrice")
+                .and_then(|v| v.as_f64())
+                .filter(|&p| p.is_finite() && p > 0.0)
+        })
+        .context("No positive live price in Yahoo 23/5 response")?;
 
     Ok(build_equity_nbbo_book(
         contract,
-        ts_ms,
+        now_epoch_ms(),
         mono_origin.elapsed().as_millis() as u64,
-        Some([o, h, l, last_px]),
+        None,
         last_px,
     ))
 }

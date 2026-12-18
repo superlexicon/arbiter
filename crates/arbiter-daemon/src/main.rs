@@ -16,8 +16,9 @@ use arbiter_core::{ExecutionCoordinator, StrategyRiskLimits};
 use arbiter_protocol::*;
 use arbiter_sdk::pull_latest_model_from_quant_builder;
 use arbiter_venues::{
-    check_env_credentials, fetch_kraken_live_l2_book, fetch_yahoo_235_historical_l2_series,
-    fetch_yahoo_235_live_book, now_epoch_ms, DeterministicMicrostructureFeed, SuperOracleFastLaneTap,
+    check_env_credentials, fetch_bitstamp_live_l2_book, fetch_kraken_live_l2_book,
+    fetch_yahoo_235_historical_l2_series, fetch_yahoo_235_live_book, now_epoch_ms,
+    DeterministicMicrostructureFeed, SuperOracleFastLaneTap,
 };
 use clap::{Parser, Subcommand, ValueEnum};
 use serde::{Deserialize, Serialize};
@@ -1255,6 +1256,7 @@ fn run_engine(
                     for c in &engine_cfg.contracts {
                         let res = match c.venue.as_str() {
                             "KRAKEN" => fetch_kraken_live_l2_book(c, mono_origin),
+                            "BITSTAMP" => fetch_bitstamp_live_l2_book(c, mono_origin),
                             "YAHOO235" => fetch_yahoo_235_live_book(c, mono_origin),
                             _ => continue,
                         };

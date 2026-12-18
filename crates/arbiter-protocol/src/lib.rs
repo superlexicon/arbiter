@@ -85,7 +85,7 @@ pub struct ContractSpec {
 
 impl ContractSpec {
     #[inline]
-    pub fn compute_fee_usd(&self, fill_qty: f64, fill_price: f64, is_maker: bool) -> f64 {
+    pub fn compute_fee_breakdown(&self, fill_qty: f64, fill_price: f64, is_maker: bool) -> (f64, f64) {
         let rate_bps = if is_maker {
             self.maker_fee_bps
         } else {
@@ -98,6 +98,12 @@ impl ContractSpec {
         } else {
             0.0
         };
+        (ad_valorem, dma_ticket)
+    }
+
+    #[inline]
+    pub fn compute_fee_usd(&self, fill_qty: f64, fill_price: f64, is_maker: bool) -> f64 {
+        let (ad_valorem, dma_ticket) = self.compute_fee_breakdown(fill_qty, fill_price, is_maker);
         ad_valorem + dma_ticket
     }
 }
@@ -492,7 +498,7 @@ pub struct StrategyTradeStats {
     pub time_in_market_pct: f64,
 }
 
-/// Capital utilization, turnover, and execution friction diagnostics per strategy.
+/// Capital utilization, turnover, execution friction, and minimum viable portfolio size diagnostics per strategy.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct StrategyCapitalEfficiency {
     pub allocated_capital_usd: f64,
@@ -505,6 +511,20 @@ pub struct StrategyCapitalEfficiency {
     pub turnover_multiple: f64,
     pub effective_roundtrip_friction_bps: f64,
     pub fee_drag_pct_of_gross_profit: f64,
+    #[serde(default)]
+    pub total_ticket_commissions_usd: f64,
+    #[serde(default)]
+    pub net_pnl_ex_ticket_commission_usd: f64,
+    #[serde(default)]
+    pub one_lot_basket_notional_usd: f64,
+    #[serde(default)]
+    pub mechanical_min_cash_portfolio_usd: f64,
+    #[serde(default)]
+    pub mechanical_reg_t_margin_portfolio_usd: f64,
+    #[serde(default)]
+    pub min_vol_parity_portfolio_usd: f64,
+    #[serde(default)]
+    pub min_dma_fee_efficient_portfolio_usd: f64,
 }
 
 /// Complete Quant-Builder-parity investment report for an isolated Arbiter strategy process.
